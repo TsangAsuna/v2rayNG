@@ -57,6 +57,7 @@ class RealPingWorkerService(
     private val totalCount = AtomicInteger(0)
 
     fun start() {
+        val failedGuids = java.util.Collections.synchronizedList(mutableListOf<String>())
         val jobs = guids.map { guid ->
             totalCount.incrementAndGet()
             scope.launch {
@@ -65,6 +66,9 @@ class RealPingWorkerService(
                     val result = if (onlyTcp) startTcping(guid) else startRealPing(guid)
                     if (scope.isActive) {
                         onEvent(RealPingEvent.Result(guid, result))
+                        if (result < 0L) {
+                            failedGuids.add(guid)
+                        }
                     }
                 } catch (_: Throwable) {
                     // ignore
@@ -81,6 +85,20 @@ class RealPingWorkerService(
         scope.launch {
             try {
                 joinAll(*jobs.toTypedArray())
+                // Retry failed (-1) nodes once sequentially to avoid false negatives
+                // caused by concurrency congestion or slow handshakes.
+                val retryList = failedGuids.toList()
+                for (guid in retryList) {
+                    if (!isActive) break
+                    try {
+                        val result = if (onlyTcp) startTcping(guid) else startRealPing(guid)
+                        if (isActive) {
+                            onEvent(RealPingEvent.Result(guid, result))
+                        }
+                    } catch (_: Throwable) {
+                        // ignore
+                    }
+                }
                 if (isActive) {
                     onEvent(RealPingEvent.Finish("0"))
                 }
@@ -117,7 +135,7 @@ class RealPingWorkerService(
         ) {
             val url = config.server.orEmpty()
             val port = config.serverPort.orEmpty().toInt()
-            val tcpTime = SpeedtestManager.socketConnectTime(url, port, 1000)
+            val tcpTime = SpeedtestManager.socketConnectTime(url, port, 3000)
             if (tcpTime <= -1L) {
                 return retFailure
             }
@@ -145,7 +163,7 @@ class RealPingWorkerService(
         ) {
             val url = config.server.orEmpty()
             val port = config.serverPort.orEmpty().toInt()
-            val tcpTime = SpeedtestManager.socketConnectTime(url, port, 1000)
+            val tcpTime = SpeedtestManager.socketConnectTime(url, port, 3000)
 
             return tcpTime
         }
